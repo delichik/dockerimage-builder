@@ -1,0 +1,9 @@
+# Local secrets.
+.env
+
+# Runtime state and user code: keep the directories, ignore their contents.
+data/
+sdk/*
+!sdk/.gitkeep
+workspace/*
+!workspace/.gitkeep

@@ -1,0 +1,6 @@
+.env
+.git
+.gitignore
+data/
+sdk/
+workspace/

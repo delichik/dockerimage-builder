@@ -1,0 +1,183 @@
+name: Build Paseo + DSH image
+
+# This workflow is intentionally manual-only. Every dispatch resolves the
+# newest stable Paseo release and the latest compatible DSH + provider plugin.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: paseo-dsh-manual
+  cancel-in-progress: false
+
+env:
+  PASEO_REPO: ghcr.io/getpaseo/paseo
+  DSH_PACKAGE: "@deepseek-ai/dsh"
+  PLUGIN_PACKAGE: paseo-dsh-direct
+  NODE_IMAGE: node:24.22.3-bookworm-slim
+
+jobs:
+  resolve:
+    name: Resolve latest versions
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.versions.outputs.image }}
+      paseo_version: ${{ steps.versions.outputs.paseo_version }}
+      dsh_version: ${{ steps.versions.outputs.dsh_version }}
+      plugin_version: ${{ steps.versions.outputs.plugin_version }}
+      dsh_compat_prefix: ${{ steps.versions.outputs.dsh_compat_prefix }}
+      tag: ${{ steps.versions.outputs.tag }}
+    steps:
+      - name: Resolve Paseo, DSH and plugin versions
+        id: versions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NPM_CONFIG_UPDATE_NOTIFIER: "false"
+        run: |
+          set -euo pipefail
+
+          PASEO_VERSION="$(gh api repos/getpaseo/paseo/releases/latest --jq '.tag_name')"
+          PASEO_VERSION="${PASEO_VERSION#v}"
+          if [[ ! "$PASEO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Latest Paseo release is not a stable semver tag: '${PASEO_VERSION}'"
+            exit 1
+          fi
+          echo "Latest stable Paseo release: ${PASEO_VERSION}"
+          docker manifest inspect "${PASEO_REPO}:${PASEO_VERSION}" >/dev/null
+
+          PLUGIN_VERSION="$(npm view "${PLUGIN_PACKAGE}@latest" version --json | jq -er .)"
+          if [[ ! "$PLUGIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::npm returned an unexpected paseo-dsh-direct version: '${PLUGIN_VERSION}'"
+            exit 1
+          fi
+
+          # paseo-dsh-direct's major.minor tracks the compatible DSH line
+          # (0.3.x plugin <-> DSH 0.3.*). Refuse to silently mix mismatched lines.
+          IFS=. read -r plugin_major plugin_minor _ <<< "$PLUGIN_VERSION"
+          DSH_COMPAT_PREFIX="${plugin_major}.${plugin_minor}."
+
+          DSH_VERSION="$(npm view "${DSH_PACKAGE}@latest" version --json | jq -er .)"
+          if [[ ! "$DSH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::npm returned an unexpected DSH version: '${DSH_VERSION}'"
+            exit 1
+          fi
+          if [[ "$DSH_VERSION" != "${DSH_COMPAT_PREFIX}"* ]]; then
+            echo "::error::Latest DSH ${DSH_VERSION} is outside paseo-dsh-direct ${PLUGIN_VERSION}'s supported ${DSH_COMPAT_PREFIX}x line. Wait for a compatible plugin release."
+            exit 1
+          fi
+
+          DSH_TAG="${DSH_VERSION//+/-}"
+          TAG="paseo-${PASEO_VERSION}-dsh-${DSH_TAG}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/paseo-dsh"
+
+          echo "Paseo: ${PASEO_VERSION}"
+          echo "DSH: ${DSH_VERSION} (compatible line ${DSH_COMPAT_PREFIX}x)"
+          echo "paseo-dsh-direct: ${PLUGIN_VERSION}"
+          echo "Image: ${IMAGE}"
+          echo "Tag: ${TAG}"
+
+          {
+            echo "### Latest versions resolved"
+            echo
+            echo "| Component | Version |"
+            echo "| --- | --- |"
+            echo "| Paseo | \`${PASEO_VERSION}\` |"
+            echo "| DeepSeek Harness | \`${DSH_VERSION}\` |"
+            echo "| paseo-dsh-direct | \`${PLUGIN_VERSION}\` |"
+            echo "| Image tag | \`${TAG}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "image=${IMAGE}"
+            echo "paseo_version=${PASEO_VERSION}"
+            echo "dsh_version=${DSH_VERSION}"
+            echo "plugin_version=${PLUGIN_VERSION}"
+            echo "dsh_compat_prefix=${DSH_COMPAT_PREFIX}"
+            echo "tag=${TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.arch }} image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./paseo
+          file: ./paseo/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ${{ needs.resolve.outputs.image }}:${{ needs.resolve.outputs.tag }}-${{ matrix.arch }}
+          build-args: |
+            PASEO_IMAGE=ghcr.io/getpaseo/paseo:${{ needs.resolve.outputs.paseo_version }}
+            PASEO_VERSION=${{ needs.resolve.outputs.paseo_version }}
+            NODE_IMAGE=${{ env.NODE_IMAGE }}
+            DSH_VERSION=${{ needs.resolve.outputs.dsh_version }}
+            DSH_COMPAT_PREFIX=${{ needs.resolve.outputs.dsh_compat_prefix }}
+            PASEO_DSH_PLUGIN_VERSION=${{ needs.resolve.outputs.plugin_version }}
+          labels: |
+            org.opencontainers.image.title=Paseo + DeepSeek Harness
+            org.opencontainers.image.description=Paseo ${{ needs.resolve.outputs.paseo_version }} with DeepSeek Harness ${{ needs.resolve.outputs.dsh_version }} and an auto-updating SDK directory
+            org.opencontainers.image.version=${{ needs.resolve.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=paseo-dsh-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=paseo-dsh-${{ matrix.arch }}
+
+  publish:
+    name: Publish multi-architecture image
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push versioned and latest manifests
+        shell: bash
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            --tag "${IMAGE}:${TAG}" \
+            --tag "${IMAGE}:latest" \
+            "${IMAGE}:${TAG}-amd64" \
+            "${IMAGE}:${TAG}-arm64"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          docker buildx imagetools inspect "${IMAGE}:latest"

@@ -1,0 +1,53 @@
+name: paseo-dsh
+
+services:
+  paseo:
+    image: ${PASEO_IMAGE:-paseo-dsh:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PASEO_IMAGE: "${PASEO_BASE_IMAGE:-ghcr.io/getpaseo/paseo:0.22.0}"
+        PASEO_VERSION: "${PASEO_VERSION:-0.22.0}"
+        NODE_IMAGE: "${PASEO_NODE_IMAGE:-node:24.22.3-bookworm-slim}"
+        DSH_VERSION: "${DSH_VERSION:-latest}"
+        DSH_COMPAT_PREFIX: "${DSH_COMPAT_PREFIX:-0.3.}"
+        PASEO_DSH_PLUGIN_VERSION: "${PASEO_DSH_PLUGIN_VERSION:-0.3.2}"
+    container_name: ${PASEO_CONTAINER_NAME:-paseo-dsh}
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+    ports:
+      # Loopback by default: this port can execute code through agents.
+      - "${PASEO_PUBLISH_IP:-127.0.0.1}:${PASEO_HOST_PORT:-6767}:6767"
+
+    environment:
+      PASEO_WEB_UI_ENABLED: "true"
+      PASEO_PASSWORD: "${PASEO_PASSWORD:?Set PASEO_PASSWORD in paseo/.env}"
+      PASEO_HOSTNAMES: "${PASEO_HOSTNAMES:-}"
+      PASEO_DSH_PLUGIN_VERSION: "${PASEO_DSH_PLUGIN_VERSION:-0.3.2}"
+      DSH_VERSION: "${DSH_VERSION:-latest}"
+      DSH_COMPAT_PREFIX: "${DSH_COMPAT_PREFIX:-0.3.}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      TZ: "${TZ:-Asia/Shanghai}"
+
+    volumes:
+      # All three locations are persistent host directories. Their in-container
+      # paths are stable across stop, restart, recreate and down/up.
+      - "${PASEO_HOME_DIR:-./data/paseo-home}:/home/paseo"
+      - "${DSH_SDK_HOST_DIR:-./sdk}:/opt/dsh"
+      - "${PASEO_WORKSPACE_DIR:-./workspace}:/workspace"
+
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:6767/api/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # First start seeds DSH locally, checks npm and installs the Paseo plugin.
+      start_period: 180s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
